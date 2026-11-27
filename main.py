@@ -24,6 +24,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ValidationError
 
 from config_loader import config_loader
+from streaming_tool_parser import IncrementalFunctionCallStreamParser
 
 logger = logging.getLogger(__name__)
 
@@ -2303,6 +2304,18 @@ async def stream_proxy_with_fc_transform(
     detector = StreamingFunctionCallDetector(trigger_signal)
     stream_id = None
     pending_finish_reason = None
+    emitted_any_downstream_chunk = False
+    live_stream_enabled = bool(
+        getattr(app_config.features, "stream_tool_calls", True)
+        and not getattr(app_config.features, "enable_fc_error_retry", False)
+    )
+    allowed_tool_names = (
+        {t.function.name for t in tools if t and t.function and t.function.name}
+        if tools is not None
+        else None
+    )
+    live_parser: Optional[IncrementalFunctionCallStreamParser] = None
+    emitted_first_tool_chunk = False
 
     def _ensure_stream_id(chunk_json: Optional[Dict[str, Any]] = None) -> str:
         nonlocal stream_id
@@ -2310,6 +2323,57 @@ async def stream_proxy_with_fc_transform(
             upstream_id = chunk_json.get("id") if isinstance(chunk_json, dict) else None
             stream_id = upstream_id or f"chatcmpl-passthrough-{uuid.uuid4().hex}"
         return stream_id
+
+    def _format_live_tool_event(ev: Dict[str, Any], model_id: str) -> bytes:
+        nonlocal emitted_first_tool_chunk, emitted_any_downstream_chunk
+        tc_id = _ensure_stream_id()
+        if ev["type"] == "tool_start":
+            tool_call_delta = {
+                "index": ev["index"],
+                "id": ev["id"],
+                "type": "function",
+                "function": {"name": ev["name"], "arguments": ""},
+            }
+            if not emitted_first_tool_chunk:
+                emitted_first_tool_chunk = True
+                delta_obj: Dict[str, Any] = {"role": "assistant", "content": None, "tool_calls": [tool_call_delta]}
+            else:
+                delta_obj = {"tool_calls": [tool_call_delta]}
+        else:
+            delta_obj = {
+                "tool_calls": [{
+                    "index": ev["index"],
+                    "function": {"arguments": ev["arguments"]},
+                }],
+            }
+        chunk_obj = {
+            "id": tc_id,
+            "object": "chat.completion.chunk",
+            "created": int(time.time()),
+            "model": model_id,
+            "choices": [{"index": 0, "delta": delta_obj, "finish_reason": None}],
+        }
+        emitted_any_downstream_chunk = True
+        return f"data: {json.dumps(chunk_obj)}\n\n".encode("utf-8")
+
+    def _build_live_terminal_chunks(model_id: str, finish_reason: str, raw_content: str = "") -> List[bytes]:
+        chunks: List[bytes] = []
+        if raw_content:
+            metadata_chunk = {
+                "object": "chat.completion.chunk.internal",
+                "_internal_fc_raw_content": raw_content,
+            }
+            chunks.append(f"data: {json.dumps(metadata_chunk)}\n\n".encode("utf-8"))
+        final_chunk = {
+            "id": _ensure_stream_id(),
+            "object": "chat.completion.chunk",
+            "created": int(time.time()),
+            "model": model_id,
+            "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+        }
+        chunks.append(f"data: {json.dumps(final_chunk)}\n\n".encode("utf-8"))
+        chunks.append(b"data: [DONE]\n\n")
+        return chunks
 
     def _prepare_tool_calls(parsed_tools: List[Dict[str, Any]]):
         tool_calls = []
@@ -2377,13 +2441,47 @@ async def stream_proxy_with_fc_transform(
             async for line in response.aiter_lines():
                 if detector.state == "tool_parsing":
                     if line.startswith("data:"):
-                        line_data = line[len("data: "):].strip()
+                        line_data = line[5:].strip()
                         if line_data and line_data != "[DONE]":
                             try:
                                 chunk_json = json.loads(line_data)
-                                delta_content = chunk_json.get("choices", [{}])[0].get("delta", {}).get("content", "") or ""
+                                _ensure_stream_id(chunk_json)
+                                choices = chunk_json.get("choices") or []
+                                if not choices:
+                                    if "usage" in chunk_json:
+                                        yield f"data: {json.dumps(chunk_json)}\n\n".encode("utf-8")
+                                    continue
+                                finish_reason = choices[0].get("finish_reason")
+                                if finish_reason:
+                                    pending_finish_reason = finish_reason
+                                delta_content = choices[0].get("delta", {}).get("content", "") or ""
+                                if not delta_content:
+                                    continue
                                 detector.content_buffer += delta_content
-                                # Early termination: once </function_calls> appears, parse and finish immediately
+
+                                if live_parser is not None:
+                                    for ev in live_parser.feed(delta_content):
+                                        yield _format_live_tool_event(ev, model)
+                                    if live_parser.finished:
+                                        if live_parser.emitted_tool_count > 0:
+                                            logger.debug(
+                                                f"🔧 Live stream finalize: emitted {live_parser.emitted_tool_count} tool calls"
+                                            )
+                                            for sse_bytes in _build_live_terminal_chunks(model, "tool_calls", detector.content_buffer):
+                                                yield sse_bytes
+                                            return
+                                        logger.warning(
+                                            "⚠️ Live stream detected </function_calls> with no valid tool calls; "
+                                            "ending stream. buffer_len=%s preview=%r",
+                                            len(detector.content_buffer),
+                                            detector.content_buffer[:200],
+                                        )
+                                        for sse_bytes in _build_live_terminal_chunks(model, "stop"):
+                                            yield sse_bytes
+                                        return
+                                    continue
+
+                                # Buffered mode: once </function_calls> appears, parse, validate, and optionally retry
                                 if "</function_calls>" in detector.content_buffer:
                                     logger.debug("🔧 Detected </function_calls> in stream, finalizing early...")
                                     parsed_tools = detector.finalize()
@@ -2440,16 +2538,22 @@ async def stream_proxy_with_fc_transform(
                     continue
                 
                 if line.startswith("data:"):
-                    line_data = line[len("data: "):].strip()
+                    line_data = line[5:].strip()
                     if not line_data or line_data == "[DONE]":
                         continue
                     
                     try:
                         chunk_json = json.loads(line_data)
-                        delta = chunk_json.get("choices", [{}])[0].get("delta", {})
+                        _ensure_stream_id(chunk_json)
+                        choices = chunk_json.get("choices") or []
+                        if not choices:
+                            if "usage" in chunk_json:
+                                yield f"data: {json.dumps(chunk_json)}\n\n".encode("utf-8")
+                            continue
+                        delta = choices[0].get("delta", {})
                         delta_content = delta.get("content", "") or ""
                         delta_reasoning = delta.get("reasoning_content", "") or ""
-                        finish_reason = chunk_json.get("choices", [{}])[0].get("finish_reason")
+                        finish_reason = choices[0].get("finish_reason")
                         
                         # Forward reasoning_content directly (it's not part of function call detection)
                         if delta_reasoning:
@@ -2460,6 +2564,7 @@ async def stream_proxy_with_fc_transform(
                                 "model": model,
                                 "choices": [{"index": 0, "delta": {"reasoning_content": delta_reasoning}}]
                             }
+                            emitted_any_downstream_chunk = True
                             yield f"data: {json.dumps(reasoning_chunk)}\n\n".encode('utf-8')
                         
                         if delta_content:
@@ -2473,9 +2578,27 @@ async def stream_proxy_with_fc_transform(
                                     "model": model,
                                     "choices": [{"index": 0, "delta": {"content": content_to_yield}}]
                                 }
+                                emitted_any_downstream_chunk = True
                                 yield f"data: {json.dumps(yield_chunk)}\n\n".encode('utf-8')
                             
                             if is_detected:
+                                if finish_reason:
+                                    pending_finish_reason = finish_reason
+                                if live_stream_enabled:
+                                    live_parser = IncrementalFunctionCallStreamParser(
+                                        trigger_signal,
+                                        allowed_tool_names=allowed_tool_names,
+                                    )
+                                    for ev in live_parser.feed(detector.content_buffer):
+                                        yield _format_live_tool_event(ev, model)
+                                    if live_parser.finished:
+                                        if live_parser.emitted_tool_count > 0:
+                                            for sse_bytes in _build_live_terminal_chunks(model, "tool_calls", detector.content_buffer):
+                                                yield sse_bytes
+                                            return
+                                        for sse_bytes in _build_live_terminal_chunks(model, "stop"):
+                                            yield sse_bytes
+                                        return
                                 # Tool call signal detected, switch to parsing mode
                                 continue
                         
@@ -2489,7 +2612,7 @@ async def stream_proxy_with_fc_transform(
         # Stream completed successfully, break out of retry loop
         break
       except Exception as exc:
-        if not _is_retriable_upstream_error(exc) or attempt >= max_attempts - 1:
+        if emitted_any_downstream_chunk or not _is_retriable_upstream_error(exc) or attempt >= max_attempts - 1:
             logger.error(f"❌ Failed to connect to upstream service: {exc}")
             logger.error(f"❌ Error type: {type(exc).__name__}")
             error_message = "Failed to connect to upstream service"
@@ -2507,50 +2630,30 @@ async def stream_proxy_with_fc_transform(
         detector = StreamingFunctionCallDetector(trigger_signal)
         stream_id = None
         pending_finish_reason = None
+        live_parser = None
+        emitted_first_tool_chunk = False
         continue
 
     if detector.state == "tool_parsing":
-        logger.debug(f"🔧 Stream ended, starting to parse tool call XML...")
-        parsed_tools = detector.finalize()
-        if parsed_tools:
-            validation_error = validate_parsed_tools(parsed_tools, tools or [])
-            if validation_error:
-                logger.info(f"🔧 Tool/schema validation failed at stream end: {validation_error}")
-                parsed_tools = None
-
-        if parsed_tools:
-            logger.debug(f"🔧 Streaming processing: Successfully parsed {len(parsed_tools)} tool calls")
-            for sse in _build_tool_call_sse_chunks(parsed_tools, model, detector.content_buffer):
-                yield sse.encode("utf-8")
-            return
-        else:
-            if app_config.features.enable_fc_error_retry and original_messages:
-                logger.info(f"🔄 Streaming FC parsing failed, attempting retry with error correction...")
-                retry_parsed = await _attempt_streaming_fc_retry(
-                    original_content=detector.content_buffer,
-                    trigger_signal=trigger_signal,
-                    messages=original_messages,
-                    url=url,
-                    headers=headers,
-                    model=model,
-                    timeout=app_config.server.timeout,
-                    tools=tools,
-                )
-                if retry_parsed:
-                    logger.info(f"✅ Streaming FC retry succeeded, parsed {len(retry_parsed)} tool calls")
-                    for sse in _build_tool_call_sse_chunks(retry_parsed, model, detector.content_buffer):
-                        yield sse.encode("utf-8")
-                    return
+        if live_parser is not None:
+            for ev in live_parser.finalize():
+                yield _format_live_tool_event(ev, model)
+            if live_parser.emitted_tool_count > 0:
+                if live_parser.has_unclosed_tool_call:
+                    terminal_finish_reason = pending_finish_reason or "length"
+                elif pending_finish_reason == "length" and not live_parser.finished:
+                    terminal_finish_reason = "length"
                 else:
-                    logger.warning(f"⚠️ Streaming FC retry also failed, falling back to text output")
-            else:
-                logger.warning(
-                    "⚠️ Detected tool call signal but XML parsing failed; outputting accumulated text. "
-                    "buffer_len=%s preview=%r",
-                    len(detector.content_buffer),
-                    detector.content_buffer[:300],
-                )
-            
+                    terminal_finish_reason = "tool_calls"
+                for sse_bytes in _build_live_terminal_chunks(model, terminal_finish_reason, detector.content_buffer):
+                    yield sse_bytes
+                return
+            logger.warning(
+                "⚠️ Live stream saw trigger signal without emitting any valid tool call; outputting accumulated text. "
+                "buffer_len=%s preview=%r",
+                len(detector.content_buffer),
+                detector.content_buffer[:300],
+            )
             if detector.content_buffer:
                 content_chunk = {
                     "id": _ensure_stream_id(),
@@ -2560,6 +2663,57 @@ async def stream_proxy_with_fc_transform(
                     "choices": [{"index": 0, "delta": {"content": detector.content_buffer}}]
                 }
                 yield f"data: {json.dumps(content_chunk)}\n\n".encode('utf-8')
+        else:
+            logger.debug(f"🔧 Stream ended, starting to parse tool call XML...")
+            parsed_tools = detector.finalize()
+            if parsed_tools:
+                validation_error = validate_parsed_tools(parsed_tools, tools or [])
+                if validation_error:
+                    logger.info(f"🔧 Tool/schema validation failed at stream end: {validation_error}")
+                    parsed_tools = None
+
+            if parsed_tools:
+                logger.debug(f"🔧 Streaming processing: Successfully parsed {len(parsed_tools)} tool calls")
+                for sse in _build_tool_call_sse_chunks(parsed_tools, model, detector.content_buffer):
+                    yield sse.encode("utf-8")
+                return
+            else:
+                if app_config.features.enable_fc_error_retry and original_messages:
+                    logger.info(f"🔄 Streaming FC parsing failed, attempting retry with error correction...")
+                    retry_parsed = await _attempt_streaming_fc_retry(
+                        original_content=detector.content_buffer,
+                        trigger_signal=trigger_signal,
+                        messages=original_messages,
+                        url=url,
+                        headers=headers,
+                        model=model,
+                        timeout=app_config.server.timeout,
+                        tools=tools,
+                    )
+                    if retry_parsed:
+                        logger.info(f"✅ Streaming FC retry succeeded, parsed {len(retry_parsed)} tool calls")
+                        for sse in _build_tool_call_sse_chunks(retry_parsed, model, detector.content_buffer):
+                            yield sse.encode("utf-8")
+                        return
+                    else:
+                        logger.warning(f"⚠️ Streaming FC retry also failed, falling back to text output")
+                else:
+                    logger.warning(
+                        "⚠️ Detected tool call signal but XML parsing failed; outputting accumulated text. "
+                        "buffer_len=%s preview=%r",
+                        len(detector.content_buffer),
+                        detector.content_buffer[:300],
+                    )
+                
+                if detector.content_buffer:
+                    content_chunk = {
+                        "id": _ensure_stream_id(),
+                        "object": "chat.completion.chunk",
+                        "created": int(time.time()),
+                        "model": model,
+                        "choices": [{"index": 0, "delta": {"content": detector.content_buffer}}]
+                    }
+                    yield f"data: {json.dumps(content_chunk)}\n\n".encode('utf-8')
 
     elif detector.state == "detecting" and detector.content_buffer:
         # If stream has ended but buffer still has remaining characters insufficient to form signal, output them
@@ -2591,6 +2745,7 @@ def read_root():
             "models_count": len(MODEL_TO_SERVICE_MAPPING),
             "features": {
                 "function_calling": app_config.features.enable_function_calling,
+                "stream_tool_calls": app_config.features.stream_tool_calls,
                 "log_level": app_config.features.log_level,
                 "convert_developer_to_system": app_config.features.convert_developer_to_system,
                 "random_trigger": True

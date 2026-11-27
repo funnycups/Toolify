@@ -77,6 +77,7 @@ class FeaturesConfig(BaseModel):
     enable_fc_error_retry: bool = Field(default=False, description="Enable automatic retry when function call parsing fails")
     fc_error_retry_max_attempts: int = Field(default=3, ge=1, le=10, description="Maximum number of retry attempts for function call error correction")
     fc_error_retry_prompt_template: Optional[str] = Field(default=None, description="Custom prompt template for function call error correction. Must contain {error_details} and {original_response} placeholders if provided.")
+    stream_tool_calls: bool = Field(default=True, description="Stream parsed tool calls incrementally as OpenAI delta.tool_calls chunks when enable_fc_error_retry is disabled")
 
     @field_validator('log_level')
     def validate_log_level(cls, v):
@@ -252,6 +253,7 @@ class ConfigLoader:
         """Get feature configuration"""
         return {
             "function_calling": self.config.features.enable_function_calling,
+            "stream_tool_calls": self.config.features.stream_tool_calls,
             "log_level": self.config.features.log_level,
             "convert_developer_to_system": self.config.features.convert_developer_to_system
         }

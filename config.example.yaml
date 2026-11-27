@@ -70,6 +70,9 @@ features:
   # the system will send the error details back to the model and ask it to retry.
   enable_fc_error_retry: false       # Enable automatic retry for function call parsing errors (default: false)
   fc_error_retry_max_attempts: 3     # Maximum retry attempts (1-10, default: 3)
+  # Stream tool_calls incrementally as OpenAI delta.tool_calls chunks when enable_fc_error_retry is false.
+  # Automatically defers to buffered parsing when enable_fc_error_retry is true so failed calls can be retried cleanly.
+  stream_tool_calls: true
   
   # Custom error retry prompt template (optional). If not provided, the default prompt will be used.
   # Must contain {error_details} and {original_response} placeholders.

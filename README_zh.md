@@ -117,6 +117,7 @@ Toolify是一个中间件代理，旨在为那些本身不支持函数调用功�
   - `prompt_template`：自定义用于指导模型如何使用工具的系统提示词。
   - `enable_fc_error_retry`：设置为`true`时，启用函数调用解析失败自动重试功能。
   - `fc_error_retry_max_attempts`：最大重试次数(1-10，默认：3)。
+  - `stream_tool_calls`：默认开启，按 OpenAI `delta.tool_calls` 规范流式逐片输出解析中的工具调用参数；开启 `enable_fc_error_retry` 时自动切换为缓冲解析以支持失败重试。
 
 ## 使用方法
 

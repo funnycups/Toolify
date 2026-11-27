@@ -117,6 +117,7 @@ Refer to [`config.example.yaml`](config.example.yaml) for detailed configuration
   - `prompt_template`: Customize the system prompt used to instruct the model on how to use tools.
   - `enable_fc_error_retry`: Set to`true`to enable automatic retry when function call parsing fails.
   - `fc_error_retry_max_attempts`: Maximum retry attempts (1-10, default: 3).
+  - `stream_tool_calls`: Set to `true` (default) to stream parsed tool calls incrementally as OpenAI `delta.tool_calls` chunks; automatically defers to buffered parsing when `enable_fc_error_retry` is enabled.
 
 ## Usage
 
